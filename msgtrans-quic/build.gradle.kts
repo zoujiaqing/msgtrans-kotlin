@@ -1,7 +1,7 @@
 plugins { kotlin("multiplatform") }
 
 // Its own version line, starting at 0.1.0 (the root sets msgtrans's).
-version = "0.2.0"
+version = "0.2.1"
 
 // msgtrans over QUIC: a separate artifact because it brings com.netonstream:quic and OpenSSL, which TCP users do not
 // need. The targets msgtrans and quic both provide: native, and the JVM (desktop and Android apps; quic's TLS through
@@ -25,14 +25,14 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api(project(":msgtrans"))
-            api("com.netonstream:quic:0.3.0")
-            // lookupHost, used directly (quic 0.3.0 brings the same io).
-            api("com.netonstream:io:0.4.0")
+            api("com.netonstream:quic:0.3.1")
+            // lookupHost, used directly (quic 0.3.1 brings the same io).
+            api("com.netonstream:io:0.4.1")
         }
         commonTest.dependencies { implementation(kotlin("test")) }
         nativeTest.dependencies {
             // Test certificates (a CA and leaves) generated with OpenSSL at test time.
-            implementation("com.netonstream:quic-testkit:0.3.0")
+            implementation("com.netonstream:quic-testkit:0.3.1")
         }
     }
 }

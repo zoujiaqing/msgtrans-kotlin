@@ -18,9 +18,12 @@ permissions:
 
 jobs:
   candidate:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 180
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Read the pins
         id: pins
@@ -62,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
         jdk: ['8', '21']
         lib:
           - { repo: io, tasks: ":io:jvmTest :io-testkit:jvmTest" }
@@ -77,6 +80,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - name: Read the pins
         id: pins
@@ -115,7 +121,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-latest]
         jdk: ['8', '21']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -123,6 +129,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: stack-candidate, path: candidate-repo }
@@ -147,6 +156,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: stack-candidate, path: candidate-repo }

@@ -6,7 +6,8 @@ plugins { kotlin("jvm") version "2.1.21" apply false }
 // hiding a module whose own declared dependencies are too old; checkPins fails any project where a com.netonstream
 // version was lifted, so each artifact must work with exactly what it declares. `run` runs all four.
 val versions = mapOf(
-    "openssl" to "4.0.2-3", "quic" to "0.3.0", "msgtrans-quic" to "0.2.0", "msgtrans-websocket" to "0.2.0", "tls-websocket" to "0.3.0",
+    "io" to "0.4.1", "http" to "0.3.1", "websocket" to "0.3.1", "tls" to "0.3.1", "msgtrans" to "0.5.1",
+    "openssl" to "4.1.0-1", "quic" to "0.3.1", "msgtrans-quic" to "0.2.1", "msgtrans-websocket" to "0.2.1", "tls-websocket" to "0.3.1",
 ).mapValues { (name, default) -> providers.gradleProperty("version.$name").getOrElse(default) }
 val artifactsOf = mapOf(
     "quic" to listOf("quic"),
@@ -38,6 +39,16 @@ subprojects {
             val lifted = mutableListOf<String>()
             fun walk(component: org.gradle.api.artifacts.result.ResolvedComponentResult, seen: MutableSet<Any>) {
                 if (!seen.add(component.id)) return
+                component.moduleVersion?.let { selected ->
+                    if (selected.group == "com.netonstream") {
+                        val owner = selected.name.removeSuffix("-jvm")
+                        versions[owner]?.let { expected ->
+                            check(selected.version == expected) {
+                                "${project.name}: $owner resolved ${selected.version}, expected baseline $expected"
+                            }
+                        }
+                    }
+                }
                 for (dep in component.dependencies) {
                     if (dep !is org.gradle.api.artifacts.result.ResolvedDependencyResult) continue
                     val requested = dep.requested

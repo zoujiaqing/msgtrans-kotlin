@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macOS kqueue, os: macos-14, tasks: ":msgtrans:macosArm64Test :msgtrans-quic:macosArm64Test :msgtrans-websocket:macosArm64Test :msgtrans:jvmTest", driver: "" }
+          - { name: macOS kqueue, os: macos-15, tasks: ":msgtrans:macosArm64Test :msgtrans-quic:macosArm64Test :msgtrans-websocket:macosArm64Test :msgtrans:jvmTest", driver: "" }
           - { name: Linux epoll, os: ubuntu-latest, tasks: ":msgtrans:linuxX64Test :msgtrans-quic:linuxX64Test :msgtrans-websocket:linuxX64Test :msgtrans:jvmTest", driver: epoll }
           - { name: Linux io_uring, os: ubuntu-latest, tasks: ":msgtrans:linuxX64Test :msgtrans-quic:linuxX64Test :msgtrans-websocket:linuxX64Test", driver: iouring }
           - { name: Linux poll, os: ubuntu-latest, tasks: ":msgtrans:linuxX64Test :msgtrans-quic:linuxX64Test :msgtrans-websocket:linuxX64Test", driver: poll }
@@ -25,6 +25,9 @@ jobs:
     env:
       NETON_IO_DRIVER: ${{ matrix.driver }}
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
@@ -77,6 +80,9 @@ jobs:
     env:
       NETON_IO_DRIVER: ${{ matrix.driver }}
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
@@ -131,11 +137,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-14, windows-latest]
+        os: [ubuntu-latest, macos-15, windows-latest]
         jdk: ['8', '21']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
+      - name: Select supported Xcode
+        if: runner.os == 'macOS'
+        run: echo "DEVELOPER_DIR=/Applications/Xcode_16.4.app/Contents/Developer" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         id: test-jdk
