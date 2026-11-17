@@ -42,6 +42,11 @@ struct Server {
 impl SessionHandler for Server {
     async fn on_connected(&self, session_id: SessionId, info: ConnectionInfo) {
         println!("[interop] rust server: session {session_id} from {}", info.peer_addr);
+        if server_first() {
+            self.handle.get().unwrap().send_with_options(
+                session_id, Bytes::from_static(b"server-first"), SendOptions::new().biz_type(201),
+            ).await.unwrap();
+        }
     }
 
     async fn on_message(&self, _session_id: SessionId, packet: Packet, sender: SessionSender) {
@@ -77,6 +82,10 @@ impl SessionHandler for Server {
 
 type Error = Box<dyn std::error::Error>;
 
+fn server_first() -> bool {
+    std::env::var("MSGTRANS_INTEROP_SERVER_FIRST").as_deref() == Ok("1")
+}
+
 async fn quic_server(addr: &str, cert: &str, key: &str, sessions: usize) -> Result<(), Error> {
     let config = QuicServerConfig::new(addr)?
         .cert_pem(std::fs::read_to_string(cert)?)
@@ -92,11 +101,13 @@ async fn server(builder: TransportServerBuilder, addr: &str, sessions: usize) ->
     let handler = Arc::new(Server { handle: OnceLock::new(), closed: AtomicUsize::new(0), sessions, done: Notify::new() });
     let transport = builder.build(handler.clone()).await?;
     let _ = handler.handle.set(transport.clone());
-    let serving = tokio::spawn(async move { transport.serve().await });
+    let owner = transport.clone();
+    let serving = tokio::spawn(async move { owner.serve().await });
     println!("[interop] rust server: listening on {addr}");
     handler.done.notified().await;
     println!("[interop] rust server: {sessions} session(s) served");
-    serving.abort();
+    assert!(transport.shutdown().await.clean);
+    serving.await??;
     Ok(())
 }
 
@@ -145,6 +156,10 @@ async fn client(builder: TransportClientBuilder, addr: &str) -> Result<(), Error
         if ok { println!("[interop] ok: {what}") } else { println!("[interop] FAIL: {what}"); failures += 1 }
     };
 
+    if server_first() {
+        let first = tokio::time::timeout(Duration::from_secs(3), one_way_rx.recv()).await;
+        check(matches!(first, Ok(Some((201, data))) if data.as_ref() == b"server-first"), "message before the client sends".into());
+    }
     for size in [0usize, 1, 1200, 70_000, 1_000_000, 3_000_000] {
         let payload = pattern(size);
         let reply = transport.request_with_options(Bytes::from(payload.clone()), RequestOptions::new().biz_type(1)).await;

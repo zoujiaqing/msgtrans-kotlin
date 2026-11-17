@@ -94,6 +94,11 @@ class InteropTest {
             if (ok) println("[interop] ok: $what") else { println("[interop] FAIL: $what"); failures++ }
         }
         withTimeout(120.seconds) {
+            if (env("MSGTRANS_INTEROP_SERVER_FIRST") == "1") {
+                val welcome = withTimeout(3.seconds) { oneWay.receive() }
+                check(welcome.first == 201 && welcome.second.decodeToString() == "server-first",
+                    "message before the client sends")
+            }
             for (size in listOf(0, 1, 1200, 70_000, 1_000_000, 3_000_000)) {
                 val payload = pattern(size)
                 check(conn.request(payload, bizType = 1).contentEquals(payload), "request echo, $size bytes")
@@ -128,6 +133,9 @@ class InteropTest {
         val done = CompletableDeferred<Unit>()
         val server = Transport.bind(this, transport) { conn ->
             println("[interop] kotlin server: session opened")
+            if (env("MSGTRANS_INTEROP_SERVER_FIRST") == "1") {
+                conn.launch { conn.send("server-first".encodeToByteArray(), bizType = 201) }
+            }
             conn.onRequest { payload, bizType ->
                 if (bizType != 200) payload
                 else ("client said: " + conn.request("server-asks".encodeToByteArray()).decodeToString()).encodeToByteArray()

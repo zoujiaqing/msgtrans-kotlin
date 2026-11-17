@@ -8,6 +8,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import neton.io.core.ClosedException
@@ -23,6 +24,7 @@ import neton.quic.proto.ClientConfig
 import neton.quic.proto.IdleTimeout
 import neton.quic.proto.PrivateKey
 import neton.quic.proto.ServerConfig
+import neton.quic.proto.TlsHandshakeData
 import neton.quic.proto.TlsClientConfig
 import neton.quic.proto.TlsServerConfig
 import neton.quic.proto.TransportConfig
@@ -31,11 +33,18 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-/**
- * The ALPN protocol of msgtrans over QUIC, offered and required by both sides (msgtrans-rust `ALPN_MSGTRANS`): a
- * msgtrans endpoint completes a handshake only with another msgtrans endpoint.
- */
+/** Legacy beta ALPN. On this protocol the client must send the first application packet. */
 const val MSGTRANS_QUIC_ALPN: String = "msgtrans/1"
+
+private const val READY_ALPN = "msgtrans/2"
+private const val MAX_PENDING_SETUP = 64
+private val SETUP_TIMEOUT = 10.seconds
+private val STREAM_PREFACE = "MSGTRANS\u0002".encodeToByteArray()
+
+private fun msgtransAlpns() = listOf(READY_ALPN.encodeToByteArray(), MSGTRANS_QUIC_ALPN.encodeToByteArray())
+
+private suspend fun QuicConnection.usesStreamPreface(): Boolean =
+    (handshakeData() as? TlsHandshakeData)?.protocol?.contentEquals(READY_ALPN.encodeToByteArray()) == true
 
 /**
  * QUIC settings shared by both sides, with msgtrans-rust's defaults (`QuicClientConfig` / `QuicServerConfig`): a
@@ -59,8 +68,9 @@ class QuicTransportOptions(
  * that carries the session's packets, each preceded by its length ([Framing.LengthPrefixed]).
  *
  * The server is verified against [trustAnchors] (its CA, or its self-signed certificate; `Certificates.system()` for
- * public certificates) and [serverName] (a DNS name or an IP address). As in msgtrans-rust, the server only learns of
- * the stream once the client sends on it, so the client should send first.
+ * public certificates) and [serverName] (a DNS name or an IP address). When msgtrans/2 is negotiated, open
+ * writes the stream preface without waiting for a reply, allowing the server to send first. A beta peer
+ * negotiating msgtrans/1 keeps the client-first framing.
  *
  * Owns its TLS configuration: [close] it once its connections are no longer needed.
  */
@@ -78,7 +88,7 @@ class QuicClientTransport private constructor(
         trustAnchors: Certificates,
         serverName: String = host.removeSurrounding("[", "]"),
         options: QuicTransportOptions = QuicTransportOptions(),
-    ) : this(host, port, serverName, TlsClientConfig(trustAnchors, listOf(MSGTRANS_QUIC_ALPN.encodeToByteArray())), options)
+    ) : this(host, port, serverName, TlsClientConfig(trustAnchors, msgtransAlpns()), options)
 
     private val clientConfig = ClientConfig(tls).transportConfig(options.transportConfig())
 
@@ -140,7 +150,11 @@ class QuicClientTransport private constructor(
         }
         val (attempt, connection) = winner ?: throw ConnectException("QUIC connect to ${hostPort()} failed: ${failure?.message ?: "no address"}")
         try {
-            val (send, recv) = connection.openBi()
+            val (send, recv) = withTimeout(options.connectTimeout) {
+                val streams = connection.openBi()
+                if (connection.usesStreamPreface()) streams.first.writeAll(STREAM_PREFACE)
+                streams
+            }
             return QuicSessionStream(QuicStream(send, recv), connection, attempt.endpoint)
         } catch (e: Throwable) {
             connection.close()
@@ -204,7 +218,7 @@ class QuicClientTransport private constructor(
             options: QuicTransportOptions = QuicTransportOptions(),
         ): QuicClientTransport = QuicClientTransport(
             host, port, serverName,
-            TlsClientConfig.dangerousNoServerVerificationForTestsOnly(listOf(MSGTRANS_QUIC_ALPN.encodeToByteArray())),
+            TlsClientConfig.dangerousNoServerVerificationForTestsOnly(msgtransAlpns()),
             options,
         )
     }
@@ -224,7 +238,7 @@ class QuicServerTransport(
     privateKey: PrivateKey,
     private val options: QuicTransportOptions = QuicTransportOptions(),
 ) : ServerTransport, AutoCloseable {
-    private val tls = TlsServerConfig(certificateChain, privateKey, listOf(MSGTRANS_QUIC_ALPN.encodeToByteArray()))
+    private val tls = TlsServerConfig(certificateChain, privateKey, msgtransAlpns())
 
     override val framing: Framing get() = Framing.LengthPrefixed
 
@@ -245,26 +259,47 @@ class QuicServerTransport(
 
     private class QuicAcceptor(private val endpoint: Endpoint, private val scope: CoroutineScope) : ServerTransport.Acceptor {
         /** Sessions whose stream is open, waiting for [accept]. */
-        private val ready = Channel<IoStream>(Channel.UNLIMITED) { it.close() }
+        private val ready = Channel<IoStream>(MAX_PENDING_SETUP) { it.close() }
+        private val setupPermits = Semaphore(MAX_PENDING_SETUP)
 
         init {
             scope.launch {
                 try {
                     while (true) {
                         val incoming = endpoint.accept() ?: break
+                        if (!setupPermits.tryAcquire()) {
+                            incoming.refuse()
+                            continue
+                        }
                         launch {
-                            val connection = try { incoming.await() } catch (e: CancellationException) { throw e } catch (e: Exception) { return@launch }
-                            val stream = try {
-                                val (send, recv) = connection.acceptBi()
-                                QuicSessionStream(QuicStream(send, recv), connection, null)
+                            var connecting: neton.quic.Connecting? = null
+                            var connection: QuicConnection? = null
+                            try {
+                                withTimeoutOrNull(SETUP_TIMEOUT) {
+                                    val pending = incoming.accept()
+                                    connecting = pending
+                                    val established = pending.await()
+                                    connecting = null
+                                    connection = established
+                                    val (send, recv) = established.acceptBi()
+                                    if (established.usesStreamPreface()) {
+                                        val preface = ByteArray(STREAM_PREFACE.size)
+                                        recv.readExact(preface)
+                                        if (!preface.contentEquals(STREAM_PREFACE)) return@withTimeoutOrNull
+                                    }
+                                    val stream = QuicSessionStream(QuicStream(send, recv), established, null)
+                                    if (ready.trySend(stream).isSuccess) connection = null
+                                }
                             } catch (e: CancellationException) {
-                                connection.close()
                                 throw e
-                            } catch (e: Exception) {
-                                connection.close()
-                                return@launch
+                            } catch (_: Exception) {
+                                // A disconnected or invalid peer ends only its own setup.
+                            } finally {
+                                incoming.close()
+                                connecting?.close()
+                                connection?.close()
+                                setupPermits.release()
                             }
-                            if (ready.trySend(stream).isFailure) stream.close()
                         }
                     }
                 } finally {

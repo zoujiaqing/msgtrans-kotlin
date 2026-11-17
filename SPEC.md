@@ -555,7 +555,10 @@ the reactor stops). The full suite passes in both modes: macOS, and Linux io_uri
 ## 16. QUIC transport, interoperable with msgtrans-rust (2026-10-09)
 
 **Wire** (msgtrans-rust 2.0.0-beta.2, `src/adapters/quic.rs`), the contract:
-- TLS 1.3 with ALPN `msgtrans/1` set on both sides: a msgtrans endpoint completes a handshake only with another one.
+- TLS 1.3 prefers ALPN `msgtrans/2`. For this ALPN the client sends the
+  nine-byte `MSGTRANS` + `0x02` preface and does not wait for a reply. The
+  server validates it before publishing the session, then may send first.
+  `msgtrans/1` carries no preface and remains client-first for 2.0 beta interop.
 - One QUIC connection per session. The client opens one bidirectional stream (`open_bi`), the server accepts it
   (`accept_bi`); QUIC makes a stream visible to the peer with its first data, so the server learns of a session when
   the client first sends.

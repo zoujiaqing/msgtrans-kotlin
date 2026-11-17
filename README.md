@@ -145,16 +145,18 @@ runReactor {
 }
 ```
 
-The wire is msgtrans-rust's (`QuicAdapter`): TLS 1.3 with ALPN `msgtrans/1` on both sides, one QUIC
-connection per session, the client opens one bidirectional stream, and every packet on it is
-preceded by its length as a u32, big-endian (`Framing.LengthPrefixed`, `LengthPrefixedPacketCodec`).
-Defaults follow msgtrans-rust: 30 s idle timeout, 15 s keep-alive, 10 s connect timeout
-(`QuicTransportOptions`). The server is always verified (trust anchors, or `Certificates.system()`);
-`QuicClientTransport.dangerousNoServerVerificationForTestsOnly` exists for tests against throwaway
-certificates, like msgtrans-rust's `danger_skip_verification`. A host name is resolved and its
-addresses tried staggered (RFC 8305), so `localhost` reaching an IPv4-only server does not wait out
-the connect timeout on `::1`. As in msgtrans-rust, the server learns of a session when the client
-first sends on it.
+The wire matches Rust MsgTrans 2.0: standard QUIC with TLS 1.3, one
+bidirectional stream, and a four-byte big-endian length before each Packet.
+Both sides prefer ALPN `msgtrans/2`. For that ALPN only, the client writes
+`MSGTRANS` followed by byte `0x02` before any Packet. The server consumes
+that preface before exposing the session, so it can send first, and the client
+does not wait for a readiness reply. When a 2.0 beta negotiates `msgtrans/1`,
+there is no preface: the client must send the first Packet.
+
+Defaults are 30 s idle, 15 s keep-alive, and 10 s connect timeout. The server's
+certificate is verified against the selected trust anchors and name. Address
+attempts are staggered so an unreachable IPv6 address does not delay IPv4
+until the full handshake timeout.
 
 Interop with msgtrans-rust 2.0.0-beta.2 is verified both ways (`interop/run-quic-interop.sh` with
 `interop/rust-peer`, in CI on Linux with epoll and io_uring): requests of 0 B to 3 MB, zstd and zlib,
@@ -189,6 +191,21 @@ Interop with msgtrans-rust 2.0.0-beta.2 is verified (`interop/run-websocket-inte
 with epoll and io_uring): the same checklist as QUIC over `ws://` in both directions and with the Rust
 client over `wss://` to the Kotlin server, plus a client on another path (404) and a client trusting
 another CA refused.
+
+### Test against an unpacked Rust 2.0.0 candidate
+
+```bash
+interop/build-rust-candidate.sh /path/to/unpacked/msgtrans-2.0.0 /tmp/msgtrans-interop-peer
+(cd interop && ./gen-certs.sh)
+MSGTRANS_INTEROP_SERVER_FIRST=1 interop/run-quic-interop.sh \
+  msgtrans-quic/build/bin/macosArm64/debugTest/test.kexe /tmp/msgtrans-interop-peer/target/release/peer
+interop/run-websocket-interop.sh \
+  msgtrans-websocket/build/bin/macosArm64/debugTest/test.kexe /tmp/msgtrans-interop-peer/target/release/peer
+```
+
+The QUIC check requires a server message before the client sends any Packet in
+both directions. The normal CI path keeps running against the published
+`2.0.0-beta.2` peer, without requiring server-first on that legacy ALPN.
 
 ## Build and test
 
