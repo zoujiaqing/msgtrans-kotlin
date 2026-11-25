@@ -138,8 +138,8 @@ class WebSocketServerTransport(
 
     private inner class WebSocketAcceptor(private val listener: TcpListener, private val scope: CoroutineScope) :
         ServerTransport.Acceptor {
-        /** Sessions whose handshake is done, waiting for [accept]. */
-        private val ready = Channel<WebSocket>(options.maxPendingConnections) { it.abort() }
+        /** Sessions whose handshake is done, waiting for [accept], with the peer IP the handshake saw. */
+        private val ready = Channel<Pair<String?, WebSocket>>(options.maxPendingConnections) { it.second.abort() }
         private val handshakes = Semaphore(options.maxConcurrentHandshakes)
 
         init {
@@ -167,6 +167,7 @@ class WebSocketServerTransport(
 
         private suspend fun handshake(tcp: IoStream) {
             var stream = tcp
+            var peerIp: String? = null
             val ws = try {
                 withTimeout(options.handshakeTimeout) {
                     tlsAcceptor?.let { stream = it(tcp) }
@@ -174,6 +175,11 @@ class WebSocketServerTransport(
                         if (request.uri.path != path) {
                             return@accept CallbackResult.Reject(Response.builder().status(404).body<String?>("Not Found"))
                         }
+                        // The real client IP of a WebSocket session comes from the TLS-terminating
+                        // proxy: X-Forwarded-For's first hop (nginx sets it for the device-ws route).
+                        peerIp = request.headers["X-Forwarded-For"]?.toStr()
+                            ?.substringBefore(',')?.trim()
+                            ?.takeIf { it.isNotEmpty() && !it.equals("unknown", ignoreCase = true) }
                         val offered = request.headers["Sec-WebSocket-Protocol"]?.toStr()
                         if (offered != null && offered.split(',').any { it.trim() == MSGTRANS_WEBSOCKET_SUBPROTOCOL }) {
                             response.headers.append("Sec-WebSocket-Protocol", HeaderValue.fromStr(MSGTRANS_WEBSOCKET_SUBPROTOCOL))
@@ -186,12 +192,12 @@ class WebSocketServerTransport(
                 if (e is CancellationException && scope.coroutineContext[Job]?.isActive == false) throw e
                 return
             }
-            if (ready.trySend(ws).isFailure) ws.abort()
+            if (ready.trySend(peerIp to ws).isFailure) ws.abort()
         }
 
         override suspend fun accept(): IoStream {
-            val ws = ready.receiveCatching().getOrNull() ?: throw ClosedException()
-            return try { WebSocketPacketStream.start(ws, options) } catch (t: Throwable) { ws.abort(); throw t }
+            val (peerIp, ws) = ready.receiveCatching().getOrNull() ?: throw ClosedException()
+            return try { WebSocketPacketStream.start(ws, options, peerIp) } catch (t: Throwable) { ws.abort(); throw t }
         }
 
         /** Stop accepting; sessions already handed out carry on. */
@@ -220,7 +226,8 @@ internal class WebSocketPacketStream private constructor(
     private val options: WebSocketTransportOptions,
     /** The keepalive and the closing handshake run here: the connection's reactor, with their own Job. */
     private val scope: CoroutineScope,
-) : IoStream {
+    override val remoteAddress: String?,
+) : IoStream, RemoteAddressStream {
     private val reader: WebSocketReader
     private val writer: WebSocketWriter
 
@@ -343,9 +350,9 @@ internal class WebSocketPacketStream private constructor(
         private val CLOSE_TIMEOUT = 1.seconds
 
         /** Wrap [ws], whose keepalive then runs on the calling coroutine's dispatcher (the connection's reactor). */
-        suspend fun start(ws: WebSocket, options: WebSocketTransportOptions): WebSocketPacketStream {
+        suspend fun start(ws: WebSocket, options: WebSocketTransportOptions, remoteAddress: String? = null): WebSocketPacketStream {
             val dispatcher = currentCoroutineContext()[kotlin.coroutines.ContinuationInterceptor]!!
-            return WebSocketPacketStream(ws, options, CoroutineScope(dispatcher + Job())).also { it.startKeepalive() }
+            return WebSocketPacketStream(ws, options, CoroutineScope(dispatcher + Job()), remoteAddress).also { it.startKeepalive() }
         }
     }
 }

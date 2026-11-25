@@ -164,6 +164,13 @@ class Connection internal constructor(
 ) {
     val writeMode: WriteMode get() = config.writeMode
     private val mailboxCapacity: Int get() = config.mailboxCapacity
+
+    /**
+     * The peer's IP address (no port), resolved once at construction: from a [RemoteAddressStream]
+     * (QUIC / WebSocket, where the byte stream is not a raw socket) or from the socket's
+     * `getpeername` (TCP). Null when neither can answer (in-memory testkit streams, closed race).
+     */
+    val remoteAddress: String? = remoteAddressOf(stream)
     /** Back-compat / explicit constructor used by tests and Transport. */
     internal constructor(stream: IoStream, scope: CoroutineScope, mailboxCapacity: Int = 256, writeMode: WriteMode = WriteMode.default)
         : this(stream, scope, ConnectionConfig(mailboxCapacity = mailboxCapacity, writeMode = writeMode))

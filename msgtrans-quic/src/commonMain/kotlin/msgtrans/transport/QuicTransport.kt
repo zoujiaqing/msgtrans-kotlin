@@ -328,8 +328,11 @@ private class QuicSessionStream(
     private val stream: QuicStream,
     private val connection: QuicConnection,
     private val endpoint: Endpoint?,
-) : IoStream by stream {
+) : IoStream by stream, RemoteAddressStream {
     private var closed = false
+
+    // The peer sits on a UDP path, not a socket fd: read it from the connection before it can close.
+    override val remoteAddress: String? = runCatching { connection.remoteAddress().toCanonical().ipString() }.getOrNull()
 
     override fun close() {
         if (closed) return
