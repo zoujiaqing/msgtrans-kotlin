@@ -1,5 +1,7 @@
 # msgtrans-kotlin
 
+> Development builds use Kotlin 2.5.0 and Gradle 9.7.1. Native consumers need a compatible 2.5 compiler. macOS builds target Apple Silicon. Published releases retain their original compiler versions.
+
 A Kotlin/Native implementation of the [msgtrans](https://github.com/zoujiaqing/msgtrans) wire
 protocol and transport, built on the [neton-io](../io) reactor.
 
@@ -278,8 +280,9 @@ dependencies {
 }
 ```
 
-- **Kotlin 2.1 hosts.** The JVM classes carry Kotlin metadata 2.2, and their stdlib is 2.2.21, so a
-  Kotlin 2.1 compiler reads them.
+- **Kotlin 2.1 hosts.** The metadata 2.2 compatibility path applies to older releases only.
+  The development branch uses Kotlin 2.5.0 for both Native and JVM. The older consumer fixtures
+  below do not establish compatibility with this branch.
 - **R8.** The keep rules ship inside the jars (`META-INF/proguard`). msgtrans's jar also covers zstd-kmp:
   zstd-kmp ships no rules, and once R8 renames its classes, the first zstd call aborts the app.
 - **zstd.** zstd works in apps: AGP picks zstd-kmp's Android variant, which carries its own libraries.

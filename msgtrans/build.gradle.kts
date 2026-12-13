@@ -7,7 +7,7 @@ plugins { kotlin("multiplatform") }
 // ship together, the way the Rust crate does. Additional protocols (WebSocket, QUIC) and the RPC
 // layer are separate modules that depend on this one; nothing needs the codec without the session.
 kotlin {
-    macosArm64(); macosX64(); linuxX64(); linuxArm64()
+    macosArm64(); linuxX64(); linuxArm64()
     iosArm64(); iosSimulatorArm64(); iosX64()
     // Android Native builds and links, but has not run on a device yet, and Android apps use the JVM
     // artifact. Off by default, so a release does not publish it; -Pmsgtrans.androidNative=true
@@ -17,25 +17,11 @@ kotlin {
     } else {
         emptyList()
     }
-    // The JVM (and Android apps through it): the transport runs on neton-io's NIO reactor. Bytecode
-    // 1.8 so an Android library can depend on it.
-    // The JVM artifact must work in Android apps built with an older Kotlin (KuiklyUI pins hosts to
-    // 2.1). Such a host never compiles against these classes, but Gradle aligns its whole classpath
-    // to the highest kotlin-stdlib anything asks for, and its compiler reads stdlib metadata at most
-    // one version ahead. So the JVM build asks for stdlib 2.2.21 and uses no stdlib API newer than
-    // 2.2 (API 2.1 is deprecated); native klibs are unaffected (they follow the compiler version).
-    coreLibrariesVersion = "2.2.21"
-    // Language 2.2 for every source set the JVM compiles (KMP also requires a source set to be no older than the ones it
-    // depends on, so native-only ones may stay newer): class metadata then says 2.2, which a Kotlin 2.1 compiler still
-    // reads (one version ahead); with the 2.4 default it refuses to compile against these classes.
+    // Keep JVM 8 bytecode. Common and Native APIs use the Kotlin 2.5 standard library.
     jvm {
-        compilerOptions {
-            jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
-            apiVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
-            languageVersion.set(org.jetbrains.kotlin.gradle.dsl.KotlinVersion.KOTLIN_2_2)
-        }
-        compilations.configureEach { allKotlinSourceSets.forAll { it.languageSettings.languageVersion = "2.2" } }
+        compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_1_8)
     }
+
 
     // zstd comes from zstd-kmp wherever it publishes a variant (Apple, Linux, JVM). It publishes none
     // for Android Native, so those targets compile the vendored upstream source instead; the codec on

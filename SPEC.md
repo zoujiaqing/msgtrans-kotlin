@@ -688,3 +688,14 @@ write operation at a time; reading runs beside them (`WebSocket.split`), and the
   and wss, echoes of 0 B to 1 MB and 100 concurrent requests each, all matching (`PASS`). Without zstd: zstd-kmp's
   JVM artifact carries desktop native libraries only, so compression with zstd is not available on Android yet.
 
+
+
+## 18. Kotlin 2.5 与本地调用预算
+
+请求和单向发送在切换 Reactor 和压缩前预留调用数及原始载荷预算。等待槽位的请求另有限额。RPC 总期限包括调度、编码和等待应答。按阶段观察结果，进入发送路径后未确认响应的写入不得自动重试。
+
+资源由所属作用域清理。取消原样向上传播，已开始的副作用须由业务对账。指标仅记录有限阶段、结果或资源用量。跨层传递剩余时间，禁止将过期时间转换为无限等待。
+
+每连接默认 1024 个在途请求，额外允许 1024 个等待请求和 1024 个并发单向发送。maxCallBytes 默认 64 MiB，计算原始请求与发送载荷，压缩帧另受帧长与出站队列约束。callUsage() 读取当前占用。超出准入预算抛 CallRejectedException。
+
+requestWithin 使用调用者剩余时间与连接正超时值的较小值。零表示立即过期。旧 request 的 timeoutMillis 为零仍表示不设期限。单个计时作用域覆盖切换线程、等槽位、编码、等出站空间、发送和应答，取代旧版 Pending 定时器。取消后回到所属 Reactor 移除等待者。observeCall 在调用方记录最终阶段、耗时、结果与 mayHaveBeenSent。RequestTimeoutException 也提供 phase 和 mayHaveBeenSent。已发布后超时只能认定结果未知，写请求禁止自动重放。

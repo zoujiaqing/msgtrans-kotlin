@@ -8,7 +8,12 @@ class ConnectionClosedException(message: String = "connection closed") : Excepti
 
 /** Raised when a request gets no response within its timeout; the connection stays open. */
 class RequestTimeoutException(val messageId: UInt, val timeoutMillis: Long) :
-    Exception("request $messageId timed out after ${timeoutMillis}ms")
+    Exception("request $messageId timed out after ${timeoutMillis}ms") {
+    var phase: CallPhase = CallPhase.RESPONSE
+        internal set
+    /** A timeout after publication cannot establish whether a remote mutation committed. */
+    val mayHaveBeenSent get() = phase == CallPhase.OUTBOUND || phase == CallPhase.RESPONSE
+}
 
 /**
  * An outbound payload the connection refuses to queue: either larger than

@@ -43,7 +43,7 @@ NETON="$ROOT/../io"
 cd "$ROOT"
 
 case "$(uname -s)-$(uname -m)" in
-  Darwin-arm64) TARGET=macosArm64;; Darwin-x86_64) TARGET=macosX64;;
+  Darwin-arm64) TARGET=macosArm64;;
   Linux-x86_64) TARGET=linuxX64;; Linux-aarch64) TARGET=linuxArm64;;
   *) echo "unsupported host $(uname -s)-$(uname -m)" >&2; exit 1;;
 esac

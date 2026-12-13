@@ -2,19 +2,17 @@ package msgtrans.transport
 
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.coroutines.Delay
-import kotlinx.coroutines.DisposableHandle
-import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.ContinuationInterceptor
@@ -70,10 +68,8 @@ enum class WriteMode {
  *
  * Memory ceiling. What the connection itself holds is bounded by [ConnectionConfig]:
  * outbound is capped at maxOutboundBytes; inbound is capped at
- * (inboundCapacity + maxInFlightRequests) × maxPayloadLength. What it does *not* bound is the
- * callers: every coroutine parked in send/request keeps its own payload alive until it is queued,
- * and how many of those exist is the application's choice, not the connection's. Bounding that
- * would mean dropping or rejecting user data, which this layer does not do silently.
+ * (inboundCapacity + maxInFlightRequests) × maxPayloadLength. Calls also reserve original payload bytes
+ * and a caller slot before dispatch. Compressed buffers have separate frame limits.
  *
  * The connection is owned by its own coroutines with a bounded outbound mailbox: a read loop
  * dispatches inbound packets and a write loop drains the mailbox. All connection state (the
@@ -121,8 +117,18 @@ class ConnectionConfig(
      * protocol fault and closes only that connection without running an application handler.
      */
     val requiredFirstRequestBizType: Int? = null,
+    /** Additional callers allowed while all request slots are occupied. */
+    val maxWaitingRequests: Int = 1024,
+    val maxConcurrentSends: Int = 1024,
+    /** Sum of original payload sizes held by active send and request calls. */
+    val maxCallBytes: Long = 64L * 1024 * 1024,
+    /** Called on the caller thread. Must be non-blocking and thread-safe. */
+    val observeCall: ((CallCompletion) -> Unit)? = null,
 ) {
     init {
+        require(maxInFlightRequests > 0 && maxWaitingRequests in 0..(Int.MAX_VALUE - maxInFlightRequests))
+        require(maxConcurrentSends > 0 && maxCallBytes > 0)
+        require(mailboxCapacity in 1 until Int.MAX_VALUE && inboundCapacity in 1 until Int.MAX_VALUE)
         require(maxDecompressedPayloadLength >= 0) {
             "maxDecompressedPayloadLength must not be negative"
         }
@@ -151,10 +157,10 @@ class ConnectionConfig(
  *
  * A local request reaches **at most one** terminal state — success, timeout, cancellation or
  * connection failure — and its registry entry, in-flight slot and deadline are released exactly
- * once (CompletableDeferred.completeExceptionally / the pending.remove guard make the transition
- * single-shot). The network may deliver a duplicate, a late, or no response: a response with no
+ * once on the owning reactor. The network may deliver a duplicate, a late, or no response: a response with no
  * matching pending id is dropped, and no response simply lets the timeout fire.
  */
+@MustUseReturnValues
 class Connection internal constructor(
     stream: IoStream,
     private val scope: CoroutineScope,
@@ -193,6 +199,7 @@ class Connection internal constructor(
             Framing.LengthPrefixed -> LengthPrefixedPacketCodec(config.maxPayloadLength).let { codec = it; framed = Framed(io, it, it) }
         }
     }
+    private var channelSlots = 0
     private val outbound = Channel<Packet>(config.mailboxCapacity)
 
     // INLINE write mode state (reactor-thread only).
@@ -201,6 +208,9 @@ class Connection internal constructor(
     private val roomWaiters = ArrayDeque<CancellableContinuation<Unit>>()
 
     /** Bytes currently queued outbound (sendQueue in INLINE mode, the channel in CHANNEL mode). */
+    private val calls = CallBudget(config)
+    fun callUsage(): CallUsage = calls.snapshot()
+
     private var queuedBytes = 0L
 
     /** The live outbound byte count, so tests can assert the budget invariant directly. */
@@ -289,32 +299,29 @@ class Connection internal constructor(
      * byte budget (both modes). Slot counts alone bound nothing once payloads vary in size, which
      * is what made the documented memory ceiling untrue.
      *
-     * When [req] is given, the wait also ends as soon as that request settles, so a deadline can
-     * abort it; returns false in that case, meaning nothing should be queued.
      */
-    private suspend fun awaitOutboundRoom(bytes: Long, req: Pending?): Boolean {
+    private suspend fun awaitOutboundRoom(bytes: Long) {
         while (!closed) {
-            if (req != null && req.isCompleted) return false
-            val slotFree = writeMode == WriteMode.CHANNEL || sendQueue.size < mailboxCapacity
-            // An empty queue always accepts one packet, so a large but legal payload cannot
-            // deadlock against its own budget.
-            val byteFree = queuedBytes == 0L || queuedBytes + bytes <= config.maxOutboundBytes
-            if (slotFree && byteFree) return true
-            suspendCancellableCoroutine<Unit> { cont ->
-                req?.roomCont = cont
-                roomWaiters.addLast(cont)
-                cont.invokeOnCancellation { roomWaiters.remove(cont); req?.roomCont = null }
+            if (hasOutboundRoom(bytes)) return
+            lateinit var parked: CancellableContinuation<Unit>
+            try {
+                suspendCancellableCoroutine<Unit> {
+                    parked = it
+                    roomWaiters.addLast(it)
+                }
+            } catch (cancel: CancellationException) {
+                // Only touch the queue after resuming on the owner.
+                if (!roomWaiters.remove(parked)) wakeOneRoomWaiter()
+                throw cancel
             }
-            req?.roomCont = null
         }
-        if (req != null && req.isCompleted) return false
         throw ConnectionClosedException()
     }
 
     /** Room for [bytes] on the outbound path right now (the non-suspending check of [awaitOutboundRoom]). */
     private fun hasOutboundRoom(bytes: Long): Boolean {
         if (closed) return false
-        val slotFree = writeMode == WriteMode.CHANNEL || sendQueue.size < mailboxCapacity
+        val slotFree = if (writeMode == WriteMode.CHANNEL) channelSlots < mailboxCapacity else sendQueue.size < mailboxCapacity
         return slotFree && (queuedBytes == 0L || queuedBytes + bytes <= config.maxOutboundBytes)
     }
 
@@ -323,63 +330,29 @@ class Connection internal constructor(
      * SPEC §12 step 3: inline, and [awaitOutboundRoom] is entered only when there is no room, so the
      * common case adds no coroutine frame.
      */
-    private suspend inline fun enqueue(packet: Packet) {
+    private suspend fun enqueue(packet: Packet, call: Call? = null) {
         checkOutboundSize(packet)
-        if (!hasOutboundRoom(packetBytes(packet))) awaitOutboundRoom(packetBytes(packet), null)
-        queuedBytes += packetBytes(packet)
+        val bytes = packetBytes(packet)
+        if (!hasOutboundRoom(bytes)) awaitOutboundRoom(bytes)
+        coroutineContext.ensureActive()
+        call?.checkDeadline()
+        call?.phase = CallPhase.OUTBOUND
+        queuedBytes += bytes
         if (writeMode == WriteMode.CHANNEL) {
-            outbound.send(packet)
+            channelSlots++
+            if (!outbound.trySend(packet).isSuccess) {
+                releaseOutboundBytes(bytes)
+                throw ConnectionClosedException()
+            }
             return
         }
         sendQueue.addLast(packet)
         if (!writerActive) drainAsWriter()
     }
 
-    /**
-     * [enqueue] for a request that has a deadline. Plain enqueue parks either in [roomWaiters]
-     * (INLINE) or inside the full outbound channel (CHANNEL), and neither wait used to be covered
-     * by the request deadline: a caller could sit in enqueue long past its timeout, which
-     * contradicted the "one deadline for the whole call" contract. Both waits now end as soon as
-     * [req] is completed.
-     */
-    private suspend inline fun enqueueForRequest(packet: Packet, req: Pending) {
-        checkOutboundSize(packet)
-        val bytes = packetBytes(packet)
-        // Deadline fired while waiting for room: nothing is queued.
-        if (hasOutboundRoom(bytes) || awaitOutboundRoom(bytes, req)) {
-            queuedBytes += bytes
-            if (writeMode == WriteMode.CHANNEL) {
-                if (!outbound.trySend(packet).isSuccess) sendRacingDeadline(packet, bytes, req)
-            } else {
-                sendQueue.addLast(packet)
-                if (!writerActive) drainAsWriter()
-            }
-        }
-    }
-
-    /**
-     * CHANNEL mode with a full (or closed) outbound channel. A coroutine parked in Channel.send
-     * cannot be woken selectively, so race the send against the request's settlement; if the
-     * deadline wins, nothing is queued and the caller's await rethrows the timeout.
-     */
-    private suspend fun sendRacingDeadline(packet: Packet, bytes: Long, req: Pending) {
-        if (req.isCompleted) { releaseOutboundBytes(bytes); return }
-        val gate = CompletableDeferred<Unit>()
-        req.gate = gate
-        var sent = false
-        try {
-            select {
-                outbound.onSend(packet) { sent = true }
-                gate.onAwait { }
-            }
-        } finally {
-            req.gate = null
-            if (!sent) releaseOutboundBytes(bytes)
-        }
-    }
-
     /** Give [bytes] back to the outbound budget and let a waiter through. */
     private fun releaseOutboundBytes(bytes: Long) {
+        if (writeMode == WriteMode.CHANNEL) channelSlots--
         queuedBytes -= bytes
         if (queuedBytes < 0L) queuedBytes = 0L
         wakeOneRoomWaiter()
@@ -520,29 +493,19 @@ class Connection internal constructor(
         writeStderrLine("msgtrans: connection closed after $what: ${t.message ?: t.toString()}")
     }
 
-    /**
-     * One outstanding request: its result, its waiters, and its deadline (it is the timer's
-     * Runnable). SPEC §13 step C: settling it resumes the parked caller directly, which replaced
-     * a CompletableDeferred and its await machinery, and the deadline lambda.
-     * Owner-reactor state only.
-     */
-    private inner class Pending(val id: UInt, val timeoutMillis: Long) : Runnable {
+    /** Only the owner mutates the registry, including cleanup after cancellation. */
+    private class Pending {
         private var response: Packet? = null
         private var error: Throwable? = null
         /** The caller, while parked for the response. */
         var waiter: CancellableContinuation<Packet>? = null
-        /** Only while racing a full outbound channel (CHANNEL mode). */
-        var gate: CompletableDeferred<Unit>? = null
         var slotCont: CancellableContinuation<Unit>? = null
-        /** Set while this request is parked waiting for outbound mailbox room (INLINE mode). */
-        var roomCont: CancellableContinuation<Unit>? = null
 
         val isCompleted: Boolean get() = response != null || error != null
 
         fun complete(packet: Packet): Boolean {
             if (isCompleted) return false
             response = packet
-            gate?.complete(Unit)
             waiter?.let { waiter = null; it.resume(packet) }
             return true
         }
@@ -550,7 +513,6 @@ class Connection internal constructor(
         fun fail(e: Throwable): Boolean {
             if (isCompleted) return false
             error = e
-            gate?.complete(Unit)
             waiter?.let { waiter = null; it.resumeWithException(e) }
             return true
         }
@@ -562,15 +524,6 @@ class Connection internal constructor(
             return suspendCancellableCoroutine { cont -> waiter = cont }
         }
 
-        /** The deadline: fails the result and wakes a parked slot- or room-waiter. */
-        override fun run() {
-            if (fail(RequestTimeoutException(id, timeoutMillis))) {
-                pending.remove(id)
-                slotCont?.let { it.resume(Unit); slotCont = null }
-                roomCont?.let { roomWaiters.remove(it); it.resume(Unit); roomCont = null }
-                wakeOneInFlightWaiter()
-            }
-        }
     }
 
     /**
@@ -589,50 +542,65 @@ class Connection internal constructor(
         bizType: Int = 0,
         timeoutMillis: Long = config.requestTimeoutMillis,
         compression: Compression = Compression.None,
-    ): ByteArray {
-        // SPEC §13 step A: a caller already on the owning reactor (the common case) runs the body
-        // directly — withContext cost a coroutine, a context merge and a child-job link per request.
-        if (kotlin.coroutines.coroutineContext[ContinuationInterceptor] === ownerInterceptor) {
-            return requestOnOwner(payload, bizType, timeoutMillis, compression)
-        }
-        return withContext(owner) { requestOnOwner(payload, bizType, timeoutMillis, compression) }
+    ): ByteArray = requestBudgeted(payload, bizType, compression,
+        if (timeoutMillis > 0) timeoutMillis.milliseconds else Duration.INFINITE)
+
+    /** Zero means expired, including when the configured timeout is disabled. */
+    suspend fun requestWithin(
+        payload: ByteArray,
+        remaining: Duration,
+        bizType: Int = 0,
+        compression: Compression = Compression.None,
+    ): ByteArray = requestBudgeted(payload, bizType, compression,
+        if (config.requestTimeoutMillis > 0) minOf(remaining, config.requestTimeoutMillis.milliseconds) else remaining)
+
+    private suspend fun requestBudgeted(
+        payload: ByteArray, bizType: Int, compression: Compression, limit: Duration,
+    ): ByteArray = calls.use(true, payload.size) { call ->
+        call.limit = limit
+        call.checkDeadline()
+        withTimeoutOrNull(limit - call.start.elapsedNow()) {
+            if (coroutineContext[ContinuationInterceptor] === ownerInterceptor) {
+                requestOnOwner(payload, bizType, compression, call)
+            } else withContext(owner) { requestOnOwner(payload, bizType, compression, call) }
+        }?.also { call.checkDeadline() } ?: throw call.timeout()
     }
 
-    private suspend fun requestOnOwner(payload: ByteArray, bizType: Int, timeoutMillis: Long, compression: Compression): ByteArray {
-            check(!closed) { "connection closed" }
-            val encoded = prepareOutboundPayload(payload, compression)
-            val id = nextRequestId()
-            val req = Pending(id, timeoutMillis)
-            // One deadline for the whole call (Pending.run).
-            val deadline: DisposableHandle? = if (timeoutMillis > 0) {
-                @OptIn(InternalCoroutinesApi::class)
-                (ownerInterceptor as Delay).invokeOnTimeout(timeoutMillis, req, owner)
-            } else null
-            try {
-                // Bounded, deadline-abortable wait for an in-flight slot.
-                while (!closed && pending.size >= config.maxInFlightRequests && !req.isCompleted) {
-                    suspendCancellableCoroutine<Unit> { cont ->
-                        req.slotCont = cont
-                        inFlightWaiters.addLast(req)
-                        cont.invokeOnCancellation { inFlightWaiters.remove(req); req.slotCont = null }
-                    }
+    private suspend fun requestOnOwner(
+        payload: ByteArray, bizType: Int, compression: Compression, call: Call,
+    ): ByteArray {
+        check(!closed) { "connection closed" }
+        call.checkDeadline()
+        call.phase = CallPhase.SLOT
+        val req = Pending()
+        var registered = false
+        try {
+            while (!closed && pending.size >= config.maxInFlightRequests) {
+                if (inFlightWaiters.size >= config.maxWaitingRequests) throw CallRejectedException("slot queue full")
+                suspendCancellableCoroutine<Unit> {
+                    req.slotCont = it
+                    inFlightWaiters.addLast(req)
                 }
-                if (req.isCompleted) return req.await().payload // timed out waiting
-                if (closed) throw ConnectionClosedException()
-                pending[id] = req
-                enqueueForRequest(Packet(
-                    PacketType.Request, id, bizType, encoded, compression = compression,
-                ), req)
-                // If the deadline fired while we were parked for mailbox room, the result is
-                // already completed with RequestTimeoutException and await() rethrows it here.
-                return req.await().payload
-            } finally {
-                deadline?.dispose()
-                req.waiter = null
-                inFlightWaiters.remove(req)
-                if (pending.remove(id) != null) wakeOneInFlightWaiter() // cancel/error path
             }
+            if (closed) throw ConnectionClosedException()
+            coroutineContext.ensureActive()
+            call.checkDeadline()
+            call.phase = CallPhase.ENCODE
+            val encoded = prepareOutboundPayload(payload, compression)
+            call.id = nextRequestId()
+            pending[call.id] = req
+            registered = true
+            call.phase = CallPhase.ROOM
+            enqueue(Packet(PacketType.Request, call.id, bizType, encoded, compression = compression), call)
+            call.phase = CallPhase.RESPONSE
+            return req.await().payload
+        } finally {
+            req.waiter = null
+            inFlightWaiters.remove(req)
+            if (registered && !req.isCompleted) pending.remove(call.id)
+            if (pending.size < config.maxInFlightRequests) wakeOneInFlightWaiter()
         }
+    }
 
     private fun wakeOneInFlightWaiter() {
         val next = inFlightWaiters.removeFirstOrNull() ?: return
@@ -659,15 +627,17 @@ class Connection internal constructor(
         payload: ByteArray,
         bizType: Int = 0,
         compression: Compression = Compression.None,
-    ) {
-        if (kotlin.coroutines.coroutineContext[ContinuationInterceptor] === ownerInterceptor) return sendOnOwner(payload, bizType, compression)
-        return withContext(owner) { sendOnOwner(payload, bizType, compression) }
+    ) = calls.use(false, payload.size) { call ->
+        if (coroutineContext[ContinuationInterceptor] === ownerInterceptor) sendOnOwner(payload, bizType, compression, call)
+        else withContext(owner) { sendOnOwner(payload, bizType, compression, call) }
     }
 
-    private suspend fun sendOnOwner(payload: ByteArray, bizType: Int, compression: Compression) {
+    private suspend fun sendOnOwner(payload: ByteArray, bizType: Int, compression: Compression, call: Call) {
         check(!closed) { "connection closed" }
+        call.phase = CallPhase.ENCODE
         val encoded = prepareOutboundPayload(payload, compression)
-        enqueue(Packet(PacketType.OneWay, nextOneWayId(), bizType, encoded, compression = compression))
+        call.phase = CallPhase.ROOM
+        enqueue(Packet(PacketType.OneWay, nextOneWayId(), bizType, encoded, compression = compression), call)
     }
 
     /**
@@ -684,7 +654,8 @@ class Connection internal constructor(
     private fun shutdown() {
         if (closed) return
         closed = true
-        outbound.close()
+        outbound.cancel()
+        channelSlots = 0
         inboundRequests.close()
         inboundEvents.close()
         io.close()
