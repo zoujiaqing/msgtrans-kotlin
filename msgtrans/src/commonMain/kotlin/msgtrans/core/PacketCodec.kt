@@ -23,25 +23,34 @@ import neton.io.codec.Encoder
 class PacketCodec(
     /** Reject a header claiming a payload larger than this before buffering it (overload guard). */
     val maxPayloadLength: Long = DEFAULT_MAX_PAYLOAD,
+    val maxMetadataSize: Int = DEFAULT_MAX_METADATA_SIZE,
 ) : Decoder<Packet>, Encoder<Packet> {
 
+    init { require(maxMetadataSize in 0..DEFAULT_MAX_METADATA_SIZE) }
+
     companion object {
+        const val DEFAULT_MAX_METADATA_SIZE = 0xFFFF
         const val DEFAULT_MAX_PAYLOAD: Long = 64L * 1024 * 1024
         /** Shared stateless default instance (encode/decode with the default limit). */
         val Default = PacketCodec()
     }
 
     override fun encode(item: Packet, out: Buffer) {
+        checkMetadata(item.metadataLength)
         out.writeByte(Packet.PROTOCOL_VERSION.toByte())
         out.writeByte(item.compression.code.toByte())
         out.writeByte(item.type.code.toByte())
         out.writeByte(item.bizType.toByte())
         out.writeU32(item.messageId)
-        out.writeU16(item.extHeader.size)
+        out.writeU16(item.metadata.size)
         out.writeU32(item.payload.size.toUInt())
         out.writeU16(item.reserved)
-        if (item.extHeader.isNotEmpty()) out.writeBytes(item.extHeader)
+        if (item.metadata.isNotEmpty()) out.writeBytes(item.metadata)
         if (item.payload.isNotEmpty()) out.writeBytes(item.payload)
+    }
+
+    internal fun checkMetadata(size: Int) {
+        if (size > maxMetadataSize) throw ProtocolException("metadata_len=$size exceeds max=$maxMetadataSize")
     }
 
     override fun decode(buf: Buffer): Packet? {
@@ -54,20 +63,21 @@ class PacketCodec(
         val type = PacketType.fromCode(buf.getUnsignedByte(2))
         val bizType = buf.getUnsignedByte(3)
         val messageId = buf.getU32(4)
-        val extHeaderLen = buf.getU16(8)
+        val metadataLength = buf.getU16(8)
+        checkMetadata(metadataLength)
         val payloadLen = buf.getU32(10).toLong() and 0xFFFFFFFFL
         val reserved = buf.getU16(14)
 
         if (payloadLen > maxPayloadLength) throw ProtocolException("payload_len=$payloadLen exceeds max=$maxPayloadLength")
 
-        val total = Packet.FIXED_HEADER_SIZE + extHeaderLen + payloadLen
+        val total = Packet.FIXED_HEADER_SIZE + metadataLength + payloadLen
         if (buf.readableBytes < total) return null
 
         buf.skip(Packet.FIXED_HEADER_SIZE)
-        val extHeader = if (extHeaderLen > 0) buf.readBytes(extHeaderLen) else Packet.EMPTY
+        val metadata = if (metadataLength > 0) buf.readBytes(metadataLength) else Packet.EMPTY
         val payload = if (payloadLen > 0) buf.readBytes(payloadLen.toInt()) else Packet.EMPTY
 
-        return Packet(type, messageId, bizType, payload, extHeader, compression, reserved)
+        return Packet(type, messageId, bizType, payload, metadata, compression, reserved)
     }
 }
 

@@ -6,7 +6,7 @@ publish = false
 description = "msgtrans-rust QUIC and WebSocket peer for the Kotlin interop runs (interop/run-*-interop.sh)"
 
 [dependencies]
-msgtrans = { version = "=2.0.0-beta.2", default-features = false, features = ["quic", "websocket", "zstd", "flate2"] }
+msgtrans = { git = "https://github.com/zoujiaqing/msgtrans.git", rev = "bc3f58e79c26f5b31164aa55a0aed323d2d302b7", default-features = false, features = ["quic", "websocket", "zstd", "flate2"] }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1"
 bytes = "1"

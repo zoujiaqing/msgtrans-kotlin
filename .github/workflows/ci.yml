@@ -67,7 +67,7 @@ jobs:
           if-no-files-found: ignore
 
   interop:
-    # msgtrans-kotlin over QUIC and over WebSocket (ws and wss) against msgtrans-rust 2.0.0-beta.2 (interop/rust-peer),
+    # msgtrans-kotlin over QUIC and over WebSocket (ws and wss) against msgtrans-rust 2.1.0 (interop/rust-peer),
     # both directions, plus the rejection cases (interop/run-quic-interop.sh, interop/run-websocket-interop.sh). Fails on
     # any unexpected result.
     name: interop with msgtrans-rust (${{ matrix.driver }})

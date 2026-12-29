@@ -678,9 +678,8 @@ dependencies = [
 
 [[package]]
 name = "msgtrans"
-version = "2.0.0-beta.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77677bbcafc981613ba6e8bc9191a63c455ea165b55552b270b273af9a855f8d"
+version = "2.1.0"
+source = "git+https://github.com/zoujiaqing/msgtrans.git?rev=bc3f58e79c26f5b31164aa55a0aed323d2d302b7#bc3f58e79c26f5b31164aa55a0aed323d2d302b7"
 dependencies = [
  "async-trait",
  "bytes",

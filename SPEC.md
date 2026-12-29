@@ -25,7 +25,7 @@ model**, neton-io owns the reactor and the sockets.
 ## 2. Wire format (contract)
 
 The byte layout is defined by `msgtrans/docs/WIRE_FORMAT.md` (protocol version 1) and must not
-drift. A 16-byte big-endian fixed header, then an optional ext header, then the payload:
+drift. A 16-byte big-endian fixed header, then optional metadata, then the payload:
 
 ```
  off  len  field            type
@@ -34,11 +34,15 @@ drift. A 16-byte big-endian fixed header, then an optional ext header, then the 
  2    1    packet_type      u8   (0 OneWay, 1 Request, 2 Response)
  3    1    biz_type         u8   application-defined, passed through
  4    4    message_id       u32 BE
- 8    2    ext_header_len   u16 BE
+ 8    2    metadata_length  u16 BE
  10   4    payload_len      u32 BE
  14   2    reserved         u16 BE (flags)
 ```
 
+- `metadata` contains opaque application bytes. The default maximum is 65,535 bytes.
+  Reject an oversized field before writing the frame prefix or consuming the header.
+  Count metadata in call and outbound queue byte budgets. Only the payload is compressed.
+  Empty metadata occupies zero body bytes. Response metadata is chosen independently.
 - `message_id` is allocated by the sender from a monotonic counter; a Response reuses the
   matching Request's id. OneWay and Request share the counter; the per-session request counter
   **refuses to wrap** (saturates and reports exhaustion — a reconnect gets a fresh session), and
@@ -212,7 +216,7 @@ connection scope), `close`.
 |---|---|
 | v0 (done) | wire-exact codec; Connection session with the contracts; request/response (timeouts, in-flight cap), one-way events, server push; over TCP; suite verified on macOS (kqueue) and Linux (io_uring/epoll, 2026-09-13) |
 | v1 | request timeout (needs a reactor timer); the Diagnostic plane (send confirmations); connection registry / broadcast on the server |
-| v1.5 | QUIC transport (done, §16); WebSocket transport (done, §17); ext-header / route tag (payload compression is complete) |
+| v1.5 | QUIC transport (done, §16); WebSocket transport (done, §17); metadata / route tag (payload compression is complete) |
 | v2 | declarative `@MsgRpc` + KSP-generated client stub / server dispatcher / route ids |
 | v2+ | cross-language conformance fixtures; multi-reactor (thread-per-core) once neton-io provides it |
 
@@ -554,7 +558,7 @@ the reactor stops). The full suite passes in both modes: macOS, and Linux io_uri
 
 ## 16. QUIC transport, interoperable with msgtrans-rust (2026-10-09)
 
-**Wire** (msgtrans-rust 2.0.0-beta.2, `src/adapters/quic.rs`), the contract:
+**Wire** (msgtrans-rust 2.1.0, `src/adapters/quic.rs`), the contract:
 - TLS 1.3 prefers ALPN `msgtrans/2`. For this ALPN the client sends the
   nine-byte `MSGTRANS` + `0x02` preface and does not wait for a reply. The
   server validates it before publishing the session, then may send first.
@@ -599,10 +603,10 @@ common code). The QUIC transports live in the separate `msgtrans-quic` artifact,
 - `LengthPrefixedPacketCodecTest` (exact bytes, round trip, partial frames, limits, mismatched lengths) on native and
   JVM; `QuicTransportTest` (request/response and push, 0 B–3 MB and compressed payloads, 4 sessions × 50 concurrent
   requests, `localhost` to an IPv4-only server, an untrusted server refused, the server observing the client's close).
-- Interop with msgtrans-rust 2.0.0-beta.2 (`interop/run-quic-interop.sh`, peer in `interop/rust-peer` from
-  crates.io): Kotlin client → Rust server and Rust client → Kotlin server, each running the same checklist — request
+- Interop with msgtrans-rust 2.1.0 (`interop/run-quic-interop.sh`, peer in `interop/rust-peer` at
+  Git revision `bc3f58e`): Kotlin client → Rust server and Rust client → Kotlin server, each running the same checklist — request
   echo at 0, 1, 1200, 70,000, 1,000,000 and 3,000,000 bytes, zstd and zlib, 64 concurrent requests, a one-way echoed
-  as a one-way with its biz_type, and a request that makes the server send a request to the client (answered by the
+  as a one-way with its biz_type and metadata, and a request that makes the server send a request to the client (answered by the
   client's handler) — all passed; a client trusting another CA is refused in both directions (Rust: `UnknownIssuer`;
   Kotlin: `certificate verify failed`), and the Kotlin server keeps serving afterwards.
 - Found while running it: a Rust client that exits right after `disconnect()` may never send its CONNECTION_CLOSE
@@ -615,7 +619,7 @@ common code). The QUIC transports live in the separate `msgtrans-quic` artifact,
 
 ## 17. WebSocket transport, interoperable with msgtrans-rust (2026-10-09)
 
-**Wire** (msgtrans-rust 2.0.0-beta.2, `src/adapters/websocket.rs`), the contract:
+**Wire** (msgtrans-rust 2.1.0, `src/adapters/websocket.rs`), the contract:
 - One binary message per packet (§2), no length prefix; a received binary message must be exactly one packet
   (`decode_exact_from`). msgtrans-rust's default `FramePolicy::Strict` rejects text messages and binary messages
   that are not a packet; its opt-in `Lenient` policy wraps them as a OneWay with the raw bytes. Kotlin is strict.
@@ -654,7 +658,7 @@ write operation at a time; reading runs beside them (`WebSocket.split`), and the
   requests, another path refused (404), `wss://` with both sides on this stack, an unanswered ping ending the session
   (a peer that never reads), answered pings keeping it, and a text message or a partial packet ending only that
   session.
-- Interop with msgtrans-rust 2.0.0-beta.2 (`interop/run-websocket-interop.sh`, the same peer and checklist as §16):
+- Interop with msgtrans-rust 2.1.0 (`interop/run-websocket-interop.sh`, the same peer and checklist as §16):
   Kotlin client → Rust server and Rust client → Kotlin server over `ws://`, and the Rust client over `wss://` (custom
   CA) to the Kotlin server — every check passed; a Rust client on another path got 404, one trusting another CA was
   refused (`UnknownIssuer`).

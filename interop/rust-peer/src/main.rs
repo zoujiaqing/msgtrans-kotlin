@@ -51,7 +51,8 @@ impl SessionHandler for Server {
 
     async fn on_message(&self, _session_id: SessionId, packet: Packet, sender: SessionSender) {
         let biz = packet.biz_type();
-        if let Err(e) = sender.send_data_with_options(packet.into_payload(), SendOptions::new().biz_type(biz)).await {
+        let metadata = Bytes::copy_from_slice(packet.metadata());
+        if let Err(e) = sender.send_data_with_options(packet.into_payload(), SendOptions::new().biz_type(biz).metadata(metadata)).await {
             println!("[interop] rust server: one-way echo failed: {e:?}");
         }
     }
@@ -143,7 +144,8 @@ async fn client(builder: TransportClientBuilder, addr: &str) -> Result<(), Error
             match event {
                 ClientEvent::Request(req) => req.respond_detached(b"rust-client-answer".to_vec()),
                 ClientEvent::Message(msg) => {
-                    let _ = one_way_tx.send((msg.biz_type(), msg.into_payload()));
+                    let metadata = msg.metadata().unwrap_or_default().to_vec();
+                    let _ = one_way_tx.send((msg.biz_type(), msg.into_payload(), metadata));
                 }
                 ClientEvent::Disconnected { .. } => break,
                 _ => {}
@@ -158,7 +160,7 @@ async fn client(builder: TransportClientBuilder, addr: &str) -> Result<(), Error
 
     if server_first() {
         let first = tokio::time::timeout(Duration::from_secs(3), one_way_rx.recv()).await;
-        check(matches!(first, Ok(Some((201, data))) if data.as_ref() == b"server-first"), "message before the client sends".into());
+        check(matches!(first, Ok(Some((201, data, _))) if data.as_ref() == b"server-first"), "message before the client sends".into());
     }
     for size in [0usize, 1, 1200, 70_000, 1_000_000, 3_000_000] {
         let payload = pattern(size);
@@ -176,12 +178,12 @@ async fn client(builder: TransportClientBuilder, addr: &str) -> Result<(), Error
     check(concurrent, "64 concurrent requests".to_string());
 
     let sent = transport
-        .send_with_options(Bytes::from_static(b"one-way"), SendOptions::new().biz_type(BIZ_ONE_WAY))
+        .send_with_options(Bytes::from_static(b"one-way"), SendOptions::new().biz_type(BIZ_ONE_WAY).metadata(Bytes::from_static(b"route:abc")))
         .await;
     let echoed = tokio::time::timeout(Duration::from_secs(10), one_way_rx.recv()).await;
     check(
-        sent.is_ok() && matches!(&echoed, Ok(Some((biz, p))) if *biz == BIZ_ONE_WAY && &p[..] == b"one-way"),
-        "one-way echoed as one-way".to_string(),
+        sent.is_ok() && matches!(&echoed, Ok(Some((biz, p, metadata))) if metadata == b"route:abc" && *biz == BIZ_ONE_WAY && &p[..] == b"one-way"),
+        "one-way echo with metadata".to_string(),
     );
 
     let asked = transport.request_with_options(Bytes::from_static(b"ask"), RequestOptions::new().biz_type(BIZ_ASK_BACK)).await;

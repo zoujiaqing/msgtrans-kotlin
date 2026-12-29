@@ -1,6 +1,6 @@
 #!/bin/bash
 # Interop between msgtrans-kotlin over WebSocket (msgtrans-websocket's InteropTest in the Kotlin test binary) and
-# msgtrans-rust 2.0.0-beta.2 (rust-peer), both directions over ws://, the Rust client over wss:// to the Kotlin server,
+# msgtrans-rust 2.1.0 (rust-peer), both directions over ws://, the Rust client over wss:// to the Kotlin server,
 # and the rejection cases.
 # Usage: run-websocket-interop.sh <kotlin test.kexe> <rust peer binary> [port base]   (run gen-certs.sh first)
 # Only processes started here are stopped (by their recorded PIDs). Exits non-zero if any case has an unexpected result.

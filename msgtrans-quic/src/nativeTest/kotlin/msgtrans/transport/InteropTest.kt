@@ -86,8 +86,8 @@ class InteropTest {
         }
         println("[interop] kotlin client: connected to $host:$port")
         conn.onRequest { _, _ -> "kotlin-client-answer".encodeToByteArray() }
-        val oneWay = Channel<Pair<Int, ByteArray>>(Channel.UNLIMITED)
-        val events = conn.launch { conn.events().collect { oneWay.send(it.bizType to it.payload) } }
+        val oneWay = Channel<Message>(Channel.UNLIMITED)
+        val events = conn.launch { conn.events().collect { oneWay.send(it) } }
 
         var failures = 0
         fun check(ok: Boolean, what: String) {
@@ -96,7 +96,7 @@ class InteropTest {
         withTimeout(120.seconds) {
             if (env("MSGTRANS_INTEROP_SERVER_FIRST") == "1") {
                 val welcome = withTimeout(3.seconds) { oneWay.receive() }
-                check(welcome.first == 201 && welcome.second.decodeToString() == "server-first",
+                check(welcome.bizType == 201 && welcome.payload.decodeToString() == "server-first",
                     "message before the client sends")
             }
             for (size in listOf(0, 1, 1200, 70_000, 1_000_000, 3_000_000)) {
@@ -110,9 +110,10 @@ class InteropTest {
             val replies = List(64) { i -> async { conn.request("c$i".encodeToByteArray()).decodeToString() } }.awaitAll()
             check(replies == List(64) { "c$it" }, "64 concurrent requests")
 
-            conn.send("one-way".encodeToByteArray(), bizType = 42)
+            conn.send("one-way".encodeToByteArray(), bizType = 42, metadata = "route:abc".encodeToByteArray())
             val echoed = withTimeoutOrNull(10.seconds) { oneWay.receive() }
-            check(echoed != null && echoed.first == 42 && echoed.second.decodeToString() == "one-way", "one-way echoed as one-way")
+            check(echoed != null && echoed.bizType == 42 && echoed.payload.decodeToString() == "one-way" &&
+                echoed.metadata.decodeToString() == "route:abc", "one-way echo with metadata")
 
             val asked = conn.request("ask".encodeToByteArray(), bizType = 200).decodeToString()
             check(asked == "client said: kotlin-client-answer", "server's reverse request answered by the client ($asked)")
@@ -140,7 +141,7 @@ class InteropTest {
                 if (bizType != 200) payload
                 else ("client said: " + conn.request("server-asks".encodeToByteArray()).decodeToString()).encodeToByteArray()
             }
-            conn.launch { conn.events().collect { conn.send(it.payload, it.bizType) } }
+            conn.launch { conn.events().collect { conn.send(it.payload, it.bizType, metadata = it.metadata) } }
             conn.onClose {
                 println("[interop] kotlin server: session closed")
                 if (++closed >= sessions) done.complete(Unit)

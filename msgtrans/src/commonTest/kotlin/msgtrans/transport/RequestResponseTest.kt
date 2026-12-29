@@ -20,6 +20,36 @@ import kotlin.test.assertFalse
  * over real TCP with the msgtrans wire codec on the neton-io reactor.
  */
 class RequestResponseTest {
+    @Test
+    fun metadataAcrossTcp() = runReactor {
+        val port = 19689
+        val server = Transport.bind(this, "127.0.0.1", port) { peer ->
+            peer.onRequestMessage { request ->
+                Message(request.bizType, request.metadata, request.payload)
+            }
+            peer.launch {
+                val event = peer.events().first()
+                peer.send(event.payload, metadata = event.metadata)
+            }
+        }
+        val job = launch { server.acceptLoop() }
+        val client = Transport.connect(this, "127.0.0.1", port)
+        try {
+            val meta = byteArrayOf(0, -1, 42)
+            val body = "compressed".encodeToByteArray()
+            val reply = client.requestMessage(body, 7, compression = Compression.Zlib, metadata = meta)
+            assertEquals(7, reply.bizType)
+            assertContentEquals(meta, reply.payload)
+            assertContentEquals(body, reply.metadata)
+            client.send(body, metadata = meta)
+            assertContentEquals(meta, client.events().first().metadata)
+        } finally {
+            client.close()
+            job.cancelAndJoin()
+            server.close()
+        }
+    }
+
 
     @Test
     fun requestResponse() = runReactor {

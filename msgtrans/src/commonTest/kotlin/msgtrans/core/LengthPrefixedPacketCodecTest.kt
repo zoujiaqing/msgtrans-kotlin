@@ -21,7 +21,7 @@ class LengthPrefixedPacketCodecTest {
             0, 0, 0, 18,            // frame length: 16-byte header + 2-byte payload
             1, 0, 1, 100,           // version, compression, Request, biz_type
             1, 2, 3, 4,             // message_id
-            0, 0, 0, 0, 0, 2, 0, 0, // ext_header_len, payload_len, reserved
+            0, 0, 0, 0, 0, 2, 0, 0, // metadata_len, payload_len, reserved
             'h'.code.toByte(), 'i'.code.toByte(),
         )
         assertContentEquals(expected, buf.peekAll())
@@ -35,7 +35,7 @@ class LengthPrefixedPacketCodecTest {
         codec.encode(a, buf); codec.encode(b, buf)
         val first = codec.decode(buf)!!
         assertEquals(PacketType.Response, first.type); assertEquals(7u, first.messageId)
-        assertContentEquals(a.payload, first.payload); assertContentEquals(a.extHeader, first.extHeader)
+        assertContentEquals(a.payload, first.payload); assertContentEquals(a.metadata, first.metadata)
         assertEquals(Compression.Zlib, first.compression); assertEquals(5, first.reserved)
         assertEquals(4 + 16, buf.readableBytes)
         assertEquals(8u, codec.decode(buf)!!.messageId)

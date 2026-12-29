@@ -5,8 +5,34 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
 
 class PacketCodecTest {
+    @Test
+    fun rustFixture05() {
+        val packet = Packet.oneWay("data".encodeToByteArray(), 0, 7u)
+            .withMetadata("route:abc".encodeToByteArray())
+        val buf = Buffer()
+        PacketCodec.Default.encode(packet, buf)
+        assertEquals(9, packet.metadataLength)
+        assertContentEquals(byteArrayOf(1,0,0,0,0,0,0,7,0,9,0,0,0,4,0,0) +
+            "route:abcdata".encodeToByteArray(), buf.peekAll())
+        assertContentEquals(packet.metadata, PacketCodec.Default.decode(buf)!!.metadata)
+    }
+
+    @Test
+    fun metadataLimits() {
+        val buf = Buffer()
+        val packet = Packet.request(Packet.EMPTY, 1, 7u, metadata = ByteArray(65535))
+        val oversized = packet.withMetadata(ByteArray(65536))
+        assertFailsWith<ProtocolException> { PacketCodec.Default.encode(oversized, buf) }
+        assertFailsWith<ProtocolException> { LengthPrefixedPacketCodec().encode(oversized, buf) }
+        assertEquals(0, buf.readableBytes)
+        PacketCodec.Default.encode(packet, buf)
+        assertFailsWith<ProtocolException> { PacketCodec(maxMetadataSize = 1).decode(buf) }
+        assertContentEquals(packet.metadata, PacketCodec.Default.decode(buf)!!.metadata)
+    }
+
 
     @Test
     fun exactWireLayout() {
@@ -21,7 +47,7 @@ class PacketCodecTest {
             1,          // packet_type = Request
             100.toByte(), // biz_type
             0x01, 0x02, 0x03, 0x04, // message_id (BE)
-            0x00, 0x00,             // ext_header_len = 0 (BE)
+            0x00, 0x00,             // metadata_len = 0 (BE)
             0x00, 0x00, 0x00, 0x02, // payload_len = 2 (BE)
             0x00, 0x00,             // reserved
             'h'.code.toByte(), 'i'.code.toByte(),
@@ -36,7 +62,7 @@ class PacketCodecTest {
             messageId = 0xFFFFFFFEu,
             bizType = 7,
             payload = "hello msgtrans".encodeToByteArray(),
-            extHeader = byteArrayOf(9, 8, 7),
+            metadata = byteArrayOf(9, 8, 7),
             compression = Compression.Zlib,
             reserved = Flags.HAS_ROUTE_TAG,
         )
@@ -48,7 +74,7 @@ class PacketCodecTest {
         assertEquals(0xFFFFFFFEu, decoded.messageId)
         assertEquals(7, decoded.bizType)
         assertContentEquals(original.payload, decoded.payload)
-        assertContentEquals(original.extHeader, decoded.extHeader)
+        assertContentEquals(original.metadata, decoded.metadata)
         assertEquals(Compression.Zlib, decoded.compression)
         assertEquals(Flags.HAS_ROUTE_TAG, decoded.reserved)
         assertEquals(0, buf.readableBytes) // fully consumed

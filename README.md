@@ -9,6 +9,35 @@ It is the language mapping of the msgtrans Rust surface and the TypeScript clien
 semantics, same request/response correlation, same wire bytes. The wire format is the single
 source of truth and cross-language conformance is the contract.
 
+## Metadata in the Rust 2.1 API
+
+**Fixed header (16 bytes) → metadata → payload.** Like HTTP headers, metadata
+carries context such as an application version, language, time zone or trace ID.
+The peers agree on the encoding. MsgTrans passes these bytes through unchanged
+and compresses only the payload. Responses can carry independent metadata.
+
+Wire v1 is unchanged. At byte offset 8, a big-endian unsigned 16-bit integer
+gives the metadata length (0–65,535 bytes). Zero means the payload starts at
+byte 16. Reserved flags remain separate.
+
+This checkout replaces `Packet.extHeader` with `Packet.metadata`. Recompile Kotlin
+callers and update named arguments. Published releases keep their original APIs.
+
+```kotlin
+// Same application-defined language TLV as the Rust and TypeScript examples.
+val metadata = byteArrayOf(2, 0, 5) + "zh-CN".encodeToByteArray()
+val body = """{"text":"hello"}""".encodeToByteArray()
+connection.send(body, metadata = metadata)
+val reply = connection.requestMessage(body, metadata = metadata)
+println(reply.metadata.size)
+```
+
+`request()` still returns the payload. Use `events()` for one-way messages and
+`onRequestMessage { req -> Message(req.bizType, result, responseMetadata) }`
+for metadata-aware handlers. Registering either request handler replaces the other.
+For packets use `packet.withMetadata(bytes)` and `packet.metadataLength`.
+Configure `ConnectionConfig.maxMetadataSize` for both directions.
+
 ## Architecture
 
 The **contracts** (stable) and the **current implementation** (replaceable) are kept separate on
@@ -160,9 +189,9 @@ certificate is verified against the selected trust anchors and name. Address
 attempts are staggered so an unreachable IPv6 address does not delay IPv4
 until the full handshake timeout.
 
-Interop with msgtrans-rust 2.0.0-beta.2 is verified both ways (`interop/run-quic-interop.sh` with
+Interop with msgtrans-rust 2.1.0 is verified both ways (`interop/run-quic-interop.sh` with
 `interop/rust-peer`, in CI on Linux with epoll and io_uring): requests of 0 B to 3 MB, zstd and zlib,
-64 concurrent requests, one-way echo, a server-initiated request answered by the client, and the
+64 concurrent requests, one-way echo with metadata, a server-initiated request answered by the client, and the
 refusal of a server certificate from another CA in each direction.
 
 ### WebSocket
@@ -189,15 +218,15 @@ the accept loop. `wss://`: the client takes a `TlsConnector` (`WssConnector` fro
 `com.netonstream:tls-websocket`), the server a `tlsAcceptor` (`{ tlsAccept(it, context) }` from
 `com.netonstream:tls`; msgtrans-rust's WebSocket server has no TLS of its own).
 
-Interop with msgtrans-rust 2.0.0-beta.2 is verified (`interop/run-websocket-interop.sh`, in CI on Linux
+Interop with msgtrans-rust 2.1.0 is verified (`interop/run-websocket-interop.sh`, in CI on Linux
 with epoll and io_uring): the same checklist as QUIC over `ws://` in both directions and with the Rust
 client over `wss://` to the Kotlin server, plus a client on another path (404) and a client trusting
 another CA refused.
 
-### Test against an unpacked Rust 2.0.0 candidate
+### Test against an unpacked Rust 2.1.0 candidate
 
 ```bash
-interop/build-rust-candidate.sh /path/to/unpacked/msgtrans-2.0.0 /tmp/msgtrans-interop-peer
+interop/build-rust-candidate.sh /path/to/unpacked/msgtrans-2.1.0 /tmp/msgtrans-interop-peer
 (cd interop && ./gen-certs.sh)
 MSGTRANS_INTEROP_SERVER_FIRST=1 interop/run-quic-interop.sh \
   msgtrans-quic/build/bin/macosArm64/debugTest/test.kexe /tmp/msgtrans-interop-peer/target/release/peer
@@ -206,8 +235,8 @@ interop/run-websocket-interop.sh \
 ```
 
 The QUIC check requires a server message before the client sends any Packet in
-both directions. The normal CI path keeps running against the published
-`2.0.0-beta.2` peer, without requiring server-first on that legacy ALPN.
+both directions. CI pins the Rust peer to `bc3f58e` until the 2.1.0 crate is published.
+Both peers verify the one-way metadata bytes independently of the payload.
 
 ## Build and test
 
@@ -304,7 +333,7 @@ transport) passes on an arm64-v8a emulator (API 36) running the test binary unde
 x86 and x86_64 compile and link. Building those targets needs an NDK (`ANDROID_NDK_HOME`, or the
 newest under `<sdk>/ndk`). The zlib compressor moved from `compress2` to deflate streaming at the
 same default level for that width reason; Kotlin-to-Rust zlib decoding has not been re-run since. Next: the remaining wire
-fixtures against Rust/TS, WebSocket transport, and the ext-header/route-tag path.
+fixtures against Rust/TS, WebSocket transport, and the metadata/route-tag path.
 
 ## Benchmark
 

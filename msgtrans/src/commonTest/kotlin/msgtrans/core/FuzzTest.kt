@@ -37,7 +37,7 @@ private fun Random.packet(): Packet = Packet(
     messageId = nextInt().toUInt(),
     bizType = nextInt(256),
     payload = nextBytes(if (nextInt(8) == 0) nextInt(0, 5000) else nextInt(0, 64)),
-    extHeader = nextBytes(if (nextBoolean()) 0 else nextInt(0, 32)),
+    metadata = nextBytes(if (nextBoolean()) 0 else nextInt(0, 32)),
     compression = Compression.entries.random(this),
     reserved = nextInt(65536),
 )
@@ -47,7 +47,7 @@ private fun assertSamePacket(expected: Packet, actual: Packet) {
     assertEquals(expected.messageId, actual.messageId)
     assertEquals(expected.bizType, actual.bizType)
     assertContentEquals(expected.payload, actual.payload)
-    assertContentEquals(expected.extHeader, actual.extHeader)
+    assertContentEquals(expected.metadata, actual.metadata)
     assertEquals(expected.compression, actual.compression)
     assertEquals(expected.reserved, actual.reserved)
 }
@@ -70,7 +70,7 @@ class FuzzTest {
                         assertEquals(before, buf.readableBytes, "a null result consumes nothing")
                         break
                     }
-                    assertEquals(Packet.FIXED_HEADER_SIZE + p.extHeader.size + p.payload.size, before - buf.readableBytes)
+                    assertEquals(Packet.FIXED_HEADER_SIZE + p.metadata.size + p.payload.size, before - buf.readableBytes)
                     assertTrue(p.payload.size <= codec.maxPayloadLength)
                     out += p
                 }

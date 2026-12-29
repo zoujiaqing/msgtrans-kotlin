@@ -43,7 +43,7 @@ open class ProtocolException(message: String) : Exception(message)
 
 /**
  * One msgtrans packet. Layout is defined by the wire spec (16-byte big-endian fixed header,
- * then ext header, then payload). This is the language-neutral contract shared with the Rust
+ * then metadata, then payload). This is the language-neutral contract shared with the Rust
  * and TypeScript implementations, so field semantics must not drift.
  *
  * [messageId] is a u32 (represented as [UInt]); the sender allocates it from a monotonic
@@ -54,7 +54,7 @@ class Packet(
     val messageId: UInt,
     val bizType: Int = 0,
     val payload: ByteArray = EMPTY,
-    val extHeader: ByteArray = EMPTY,
+    val metadata: ByteArray = EMPTY,
     val compression: Compression = Compression.None,
     val reserved: Int = 0,
 ) {
@@ -63,25 +63,30 @@ class Packet(
         require(reserved in 0..0xFFFF) { "reserved out of range: $reserved" }
     }
 
+    val metadataLength: Int get() = metadata.size
+
+    fun withMetadata(metadata: ByteArray): Packet =
+        Packet(type, messageId, bizType, payload, metadata, compression, reserved)
+
     /** Total serialized size in bytes. */
-    val size: Int get() = FIXED_HEADER_SIZE + extHeader.size + payload.size
+    val size: Int get() = FIXED_HEADER_SIZE + metadata.size + payload.size
 
     internal fun withPayload(newPayload: ByteArray, newCompression: Compression): Packet =
-        Packet(type, messageId, bizType, newPayload, extHeader, newCompression, reserved)
+        Packet(type, messageId, bizType, newPayload, metadata, newCompression, reserved)
 
     companion object {
         const val PROTOCOL_VERSION = 1
         const val FIXED_HEADER_SIZE = 16
         val EMPTY = ByteArray(0)
 
-        fun oneWay(payload: ByteArray, bizType: Int, messageId: UInt): Packet =
-            Packet(PacketType.OneWay, messageId, bizType, payload)
+        fun oneWay(payload: ByteArray, bizType: Int, messageId: UInt, metadata: ByteArray = EMPTY): Packet =
+            Packet(PacketType.OneWay, messageId, bizType, payload, metadata)
 
-        fun request(payload: ByteArray, bizType: Int, messageId: UInt): Packet =
-            Packet(PacketType.Request, messageId, bizType, payload)
+        fun request(payload: ByteArray, bizType: Int, messageId: UInt, metadata: ByteArray = EMPTY): Packet =
+            Packet(PacketType.Request, messageId, bizType, payload, metadata)
 
         /** A response reuses the request's [messageId]. */
-        fun response(payload: ByteArray, bizType: Int, messageId: UInt): Packet =
-            Packet(PacketType.Response, messageId, bizType, payload)
+        fun response(payload: ByteArray, bizType: Int, messageId: UInt, metadata: ByteArray = EMPTY): Packet =
+            Packet(PacketType.Response, messageId, bizType, payload, metadata)
     }
 }

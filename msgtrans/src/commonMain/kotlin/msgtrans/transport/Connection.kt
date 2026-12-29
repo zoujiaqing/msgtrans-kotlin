@@ -68,7 +68,7 @@ enum class WriteMode {
  *
  * Memory ceiling. What the connection itself holds is bounded by [ConnectionConfig]:
  * outbound is capped at maxOutboundBytes; inbound is capped at
- * (inboundCapacity + maxInFlightRequests) × maxPayloadLength. Calls also reserve original payload bytes
+ * (inboundCapacity + maxInFlightRequests) × (maxPayloadLength + maxMetadataSize). Calls also reserve payload and metadata bytes
  * and a caller slot before dispatch. Compressed buffers have separate frame limits.
  *
  * The connection is owned by its own coroutines with a bounded outbound mailbox: a read loop
@@ -120,12 +120,14 @@ class ConnectionConfig(
     /** Additional callers allowed while all request slots are occupied. */
     val maxWaitingRequests: Int = 1024,
     val maxConcurrentSends: Int = 1024,
-    /** Sum of original payload sizes held by active send and request calls. */
+    /** Sum of original payload and metadata sizes held by active send and request calls. */
     val maxCallBytes: Long = 64L * 1024 * 1024,
     /** Called on the caller thread. Must be non-blocking and thread-safe. */
     val observeCall: ((CallCompletion) -> Unit)? = null,
+    val maxMetadataSize: Int = PacketCodec.DEFAULT_MAX_METADATA_SIZE,
 ) {
     init {
+        require(maxMetadataSize in 0..PacketCodec.DEFAULT_MAX_METADATA_SIZE)
         require(maxInFlightRequests > 0 && maxWaitingRequests in 0..(Int.MAX_VALUE - maxInFlightRequests))
         require(maxConcurrentSends > 0 && maxCallBytes > 0)
         require(mailboxCapacity in 1 until Int.MAX_VALUE && inboundCapacity in 1 until Int.MAX_VALUE)
@@ -195,8 +197,8 @@ class Connection internal constructor(
 
     init {
         when (framing) {
-            Framing.Packets -> PacketCodec(config.maxPayloadLength).let { codec = it; framed = Framed(io, it, it) }
-            Framing.LengthPrefixed -> LengthPrefixedPacketCodec(config.maxPayloadLength).let { codec = it; framed = Framed(io, it, it) }
+            Framing.Packets -> PacketCodec(config.maxPayloadLength, config.maxMetadataSize).let { codec = it; framed = Framed(io, it, it) }
+            Framing.LengthPrefixed -> LengthPrefixedPacketCodec(config.maxPayloadLength, config.maxMetadataSize).let { codec = it; framed = Framed(io, it, it) }
         }
     }
     private var channelSlots = 0
@@ -224,6 +226,7 @@ class Connection internal constructor(
     private val pending = IdMap<Pending>()
     private var requestId: UInt = 0u   // per-session, refuses to wrap
     private var oneWayId: UInt = 0u    // separate, free to wrap
+    private var messageHandler: (suspend (Message) -> Message)? = null
     private var requestHandler: RequestHandler? = null
     private var closeHandler: (() -> Unit)? = null
 
@@ -240,7 +243,14 @@ class Connection internal constructor(
      * reactor — the task budget bounds queue draining, not time spent inside one handler call.
      */
     fun onRequest(handler: RequestHandler) {
+        messageHandler = null
         requestHandler = handler
+    }
+
+    /** Receive request metadata and explicitly choose response metadata. */
+    fun onRequestMessage(handler: suspend (Message) -> Message) {
+        requestHandler = null
+        messageHandler = handler
     }
 
     /**
@@ -274,7 +284,7 @@ class Connection internal constructor(
         }
     }
 
-    private fun packetBytes(packet: Packet): Long = packet.payload.size.toLong()
+    private fun packetBytes(packet: Packet): Long = packet.payload.size.toLong() + packet.metadataLength
 
     private fun prepareOutboundPayload(payload: ByteArray, compression: Compression): ByteArray {
         if (compression != Compression.None && payload.size > config.maxDecompressedPayloadLength) {
@@ -290,7 +300,8 @@ class Connection internal constructor(
      */
     private fun checkOutboundSize(packet: Packet) {
         val bytes = packetBytes(packet)
-        if (bytes > config.maxPayloadLength) throw PayloadTooLargeException(bytes, config.maxPayloadLength)
+        if (packet.payload.size > config.maxPayloadLength) throw PayloadTooLargeException(packet.payload.size.toLong(), config.maxPayloadLength)
+        if (packet.metadataLength > config.maxMetadataSize) throw ProtocolException("metadata exceeds configured limit")
         if (bytes > config.maxOutboundBytes) throw PayloadTooLargeException(bytes, config.maxOutboundBytes)
     }
 
@@ -445,7 +456,7 @@ class Connection internal constructor(
                 when (packet.type) {
                     PacketType.Response -> pending.remove(packet.messageId)?.let { it.complete(packet); wakeOneInFlightWaiter() }
                     PacketType.Request -> inboundRequests.send(packet)
-                    PacketType.OneWay -> inboundEvents.send(Message(packet.bizType, packet.payload))
+                    PacketType.OneWay -> inboundEvents.send(Message(packet.bizType, packet.payload, packet.metadata))
                 }
             }
         } catch (_: ClosedException) {
@@ -468,10 +479,11 @@ class Connection internal constructor(
         try {
             while (true) {
                 val packet = inboundRequests.receive() ?: break
-                val response = requestHandler?.handle(packet.payload, packet.bizType) ?: EMPTY
+                val reply = messageHandler?.invoke(Message(packet.bizType, packet.payload, packet.metadata))
+                val response = reply?.payload ?: requestHandler?.handle(packet.payload, packet.bizType) ?: EMPTY
                 val encoded = prepareOutboundPayload(response, config.responseCompression)
                 enqueue(Packet(
-                    PacketType.Response, packet.messageId, packet.bizType, encoded,
+                    PacketType.Response, packet.messageId, reply?.bizType ?: packet.bizType, encoded, reply?.metadata ?: Packet.EMPTY,
                     compression = config.responseCompression,
                 ))
             }
@@ -542,8 +554,9 @@ class Connection internal constructor(
         bizType: Int = 0,
         timeoutMillis: Long = config.requestTimeoutMillis,
         compression: Compression = Compression.None,
-    ): ByteArray = requestBudgeted(payload, bizType, compression,
-        if (timeoutMillis > 0) timeoutMillis.milliseconds else Duration.INFINITE)
+        metadata: ByteArray = Packet.EMPTY,
+    ): ByteArray = requestBudgeted(payload, bizType, compression, metadata,
+        if (timeoutMillis > 0) timeoutMillis.milliseconds else Duration.INFINITE).payload
 
     /** Zero means expired, including when the configured timeout is disabled. */
     suspend fun requestWithin(
@@ -551,24 +564,39 @@ class Connection internal constructor(
         remaining: Duration,
         bizType: Int = 0,
         compression: Compression = Compression.None,
-    ): ByteArray = requestBudgeted(payload, bizType, compression,
-        if (config.requestTimeoutMillis > 0) minOf(remaining, config.requestTimeoutMillis.milliseconds) else remaining)
+        metadata: ByteArray = Packet.EMPTY,
+    ): ByteArray = requestBudgeted(payload, bizType, compression, metadata,
+        if (config.requestTimeoutMillis > 0) minOf(remaining, config.requestTimeoutMillis.milliseconds) else remaining).payload
+
+    /** Like request, retaining the response metadata and business type. */
+    suspend fun requestMessage(
+        payload: ByteArray, bizType: Int = 0, timeoutMillis: Long = config.requestTimeoutMillis,
+        compression: Compression = Compression.None, metadata: ByteArray = Packet.EMPTY,
+    ): Message = requestBudgeted(payload, bizType, compression, metadata,
+        if (timeoutMillis > 0) timeoutMillis.milliseconds else Duration.INFINITE)
+        .let { Message(it.bizType, it.payload, it.metadata) }
+
+    private fun callSize(payload: ByteArray, metadata: ByteArray): Int {
+        if (metadata.size > config.maxMetadataSize) throw ProtocolException("metadata exceeds configured limit")
+        require(payload.size <= Int.MAX_VALUE - metadata.size)
+        return payload.size + metadata.size
+    }
 
     private suspend fun requestBudgeted(
-        payload: ByteArray, bizType: Int, compression: Compression, limit: Duration,
-    ): ByteArray = calls.use(true, payload.size) { call ->
+        payload: ByteArray, bizType: Int, compression: Compression, metadata: ByteArray, limit: Duration,
+    ): Packet = calls.use(true, callSize(payload, metadata)) { call ->
         call.limit = limit
         call.checkDeadline()
         withTimeoutOrNull(limit - call.start.elapsedNow()) {
             if (coroutineContext[ContinuationInterceptor] === ownerInterceptor) {
-                requestOnOwner(payload, bizType, compression, call)
-            } else withContext(owner) { requestOnOwner(payload, bizType, compression, call) }
+                requestOnOwner(payload, bizType, compression, metadata, call)
+            } else withContext(owner) { requestOnOwner(payload, bizType, compression, metadata, call) }
         }?.also { call.checkDeadline() } ?: throw call.timeout()
     }
 
     private suspend fun requestOnOwner(
-        payload: ByteArray, bizType: Int, compression: Compression, call: Call,
-    ): ByteArray {
+        payload: ByteArray, bizType: Int, compression: Compression, metadata: ByteArray, call: Call,
+    ): Packet {
         check(!closed) { "connection closed" }
         call.checkDeadline()
         call.phase = CallPhase.SLOT
@@ -591,9 +619,9 @@ class Connection internal constructor(
             pending[call.id] = req
             registered = true
             call.phase = CallPhase.ROOM
-            enqueue(Packet(PacketType.Request, call.id, bizType, encoded, compression = compression), call)
+            enqueue(Packet(PacketType.Request, call.id, bizType, encoded, metadata, compression = compression), call)
             call.phase = CallPhase.RESPONSE
-            return req.await().payload
+            return req.await()
         } finally {
             req.waiter = null
             inFlightWaiters.remove(req)
@@ -616,8 +644,9 @@ class Connection internal constructor(
         bizType: Int = 0,
         timeoutMillis: Long = config.requestTimeoutMillis,
         compression: Compression = Compression.None,
+        metadata: ByteArray = Packet.EMPTY,
     ): ByteArray? = try {
-        request(payload, bizType, timeoutMillis, compression)
+        request(payload, bizType, timeoutMillis, compression, metadata)
     } catch (_: RequestTimeoutException) {
         null
     }
@@ -627,17 +656,18 @@ class Connection internal constructor(
         payload: ByteArray,
         bizType: Int = 0,
         compression: Compression = Compression.None,
-    ) = calls.use(false, payload.size) { call ->
-        if (coroutineContext[ContinuationInterceptor] === ownerInterceptor) sendOnOwner(payload, bizType, compression, call)
-        else withContext(owner) { sendOnOwner(payload, bizType, compression, call) }
+        metadata: ByteArray = Packet.EMPTY,
+    ) = calls.use(false, callSize(payload, metadata)) { call ->
+        if (coroutineContext[ContinuationInterceptor] === ownerInterceptor) sendOnOwner(payload, bizType, compression, metadata, call)
+        else withContext(owner) { sendOnOwner(payload, bizType, compression, metadata, call) }
     }
 
-    private suspend fun sendOnOwner(payload: ByteArray, bizType: Int, compression: Compression, call: Call) {
+    private suspend fun sendOnOwner(payload: ByteArray, bizType: Int, compression: Compression, metadata: ByteArray, call: Call) {
         check(!closed) { "connection closed" }
         call.phase = CallPhase.ENCODE
         val encoded = prepareOutboundPayload(payload, compression)
         call.phase = CallPhase.ROOM
-        enqueue(Packet(PacketType.OneWay, nextOneWayId(), bizType, encoded, compression = compression), call)
+        enqueue(Packet(PacketType.OneWay, nextOneWayId(), bizType, encoded, metadata, compression = compression), call)
     }
 
     /**
